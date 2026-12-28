@@ -136,6 +136,13 @@ Notes:
 `main`/`master`, on pull requests and can be started manually (**Actions →
 Build Windows → Run workflow**).
 
+A second workflow, **Publish Release** (`.github/workflows/release.yml`), is
+started manually (**Actions → Publish Release → Run workflow**, repository
+admins only). It downloads `accounts_starter.exe` from the latest successful
+**Build Windows** run, creates a GitHub Release with tag `v<version>` and
+attaches `accounts_starter-<version>.exe`. Versions auto-increment as
+`2.0.1 → … → 2.0.9 → 2.1.1 → … → 2.1.9 → 2.2.1`.
+
 ## Running
 
 Run `accounts_starter.exe` and accept the UAC prompt. Optional switches:

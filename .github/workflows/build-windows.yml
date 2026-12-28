@@ -14,7 +14,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Rust (stable MSVC)
         uses: dtolnay/rust-toolchain@stable
@@ -26,7 +26,7 @@ jobs:
         run: cargo build --release --locked
 
       - name: Upload Windows executable
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: accounts_starter-windows-x86_64
           path: target/release/accounts_starter.exe

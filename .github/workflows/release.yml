@@ -1,0 +1,219 @@
+name: Publish Release
+
+# Manual only (Actions -> Publish Release -> Run workflow). Publishes the
+# artifact of the latest successful "Build Windows" run to GitHub Releases
+# with an auto-incremented version:
+#   (none) -> 2.0.1 -> ... -> 2.0.9 -> 2.1.1 -> ... -> 2.1.9 -> 2.2.1
+# Only repository admins can run it (checked in the first step, and only
+# users with write access can trigger workflow_dispatch in GitHub anyway).
+
+on:
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: 'Optional extra text for the release notes'
+        required: false
+        type: string
+        default: ''
+
+# Two admins must not publish concurrently and compute the same version.
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write # create tags/releases, upload release assets
+  actions: read   # read Build Windows runs and download their artifacts
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Only allow repository admins
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const username = context.actor;
+            try {
+              const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                username,
+              });
+              const isAdmin =
+                data.permission === 'admin' ||
+                data.role_name === 'admin' ||
+                data.user?.permissions?.admin === true;
+              core.info(`Triggering user: ${username}, permission: ${data.permission} (role: ${data.role_name})`);
+              if (!isAdmin) {
+                core.setFailed(
+                  `Only repository admins may publish releases. ` +
+                  `Triggered by ${username} (permission: ${data.permission}).`
+                );
+              }
+            } catch (error) {
+              core.setFailed(`Could not verify admin permission for ${username}: ${error.message}`);
+            }
+
+      - name: Find latest successful build and compute next version
+        id: meta
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const branch = context.payload.repository?.default_branch || 'main';
+            const buildWorkflow = 'build-windows.yml';
+            const artifactName = 'accounts_starter-windows-x86_64';
+
+            // 1. Latest successful run of the Build Windows workflow.
+            const runs = await github.rest.actions.listWorkflowRuns({
+              owner,
+              repo,
+              workflow_id: buildWorkflow,
+              branch,
+              status: 'success',
+              per_page: 1,
+            });
+            const run = runs.data.workflow_runs[0];
+            if (!run) {
+              core.setFailed(
+                `No successful '${buildWorkflow}' run found on branch '${branch}'. ` +
+                `Run the Build Windows action at least once first.`
+              );
+              return;
+            }
+
+            // 2. Its Windows executable artifact.
+            const arts = await github.rest.actions.listWorkflowRunArtifacts({
+              owner,
+              repo,
+              run_id: run.id,
+              name: artifactName,
+              per_page: 20,
+            });
+            const artifact = arts.data.artifacts.find(a => a.name === artifactName && !a.expired);
+            if (!artifact) {
+              core.setFailed(
+                `Artifact '${artifactName}' is missing or expired on build run #${run.run_number} ` +
+                `(${run.html_url}). Run Build Windows again to produce a fresh artifact.`
+              );
+              return;
+            }
+
+            // 3. Next version from existing tags (ignores tags not X.Y.Z).
+            //    Baseline 2.0.0 so the very first release is 2.0.1.
+            const tags = await github.paginate(github.rest.repos.listTags, {
+              owner,
+              repo,
+              per_page: 100,
+            });
+            const compare = (a, b) =>
+              a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+            let max = [2, 0, 0];
+            for (const t of tags) {
+              const m = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(t.name);
+              if (!m) continue;
+              const v = [Number(m[1]), Number(m[2]), Number(m[3])];
+              if (compare(v, max) > 0) max = v;
+            }
+            let [major, minor, patch] = max;
+            patch += 1;
+            if (patch > 9) {
+              patch = 1;
+              minor += 1;
+            }
+            if (minor > 9) {
+              minor = 0;
+              major += 1;
+            }
+            const version = `${major}.${minor}.${patch}`;
+            const tag = `v${version}`;
+
+            core.info(
+              `Source build: run #${run.run_number} (${run.html_url}, commit ${run.head_sha.slice(0, 7)})\n` +
+              `Publishing version ${version} (tag ${tag}) from artifact #${artifact.id}`
+            );
+            core.setOutput('version', version);
+            core.setOutput('tag', tag);
+            core.setOutput('run_id', String(run.id));
+            core.setOutput('run_number', String(run.run_number));
+            core.setOutput('run_url', run.html_url);
+            core.setOutput('head_sha', run.head_sha);
+
+      - name: Download artifact from that build run
+        uses: actions/download-artifact@v7
+        with:
+          name: accounts_starter-windows-x86_64
+          run-id: ${{ steps.meta.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: payload
+
+      - name: Check downloaded executable
+        shell: bash
+        run: test -f payload/accounts_starter.exe
+
+      - name: Create GitHub Release and attach exe
+        uses: actions/github-script@v8
+        env:
+          REL_VERSION: ${{ steps.meta.outputs.version }}
+          REL_TAG: ${{ steps.meta.outputs.tag }}
+          REL_HEAD_SHA: ${{ steps.meta.outputs.head_sha }}
+          REL_RUN_NUMBER: ${{ steps.meta.outputs.run_number }}
+          REL_RUN_URL: ${{ steps.meta.outputs.run_url }}
+          EXTRA_NOTES: ${{ inputs.notes }}
+        with:
+          script: |
+            const fs = require('fs');
+            const { owner, repo } = context.repo;
+            const version = process.env.REL_VERSION;
+            const tag = process.env.REL_TAG;
+            const headSha = process.env.REL_HEAD_SHA;
+            const runNumber = process.env.REL_RUN_NUMBER;
+            const runUrl = process.env.REL_RUN_URL;
+            const extra = process.env.EXTRA_NOTES || '';
+
+            let body =
+              `Windows release \`${version}\` (tag \`${tag}\`).\n\n` +
+              `- Binary: \`accounts_starter-${version}.exe\`\n` +
+              `- Built from commit \`${headSha.slice(0, 7)}\`\n` +
+              `- Build action run: [#${runNumber}](${runUrl})\n`;
+            if (extra && extra.trim()) {
+              body += `\n${extra.trim()}\n`;
+            }
+
+            const { data: release } = await github.rest.repos.createRelease({
+              owner,
+              repo,
+              tag_name: tag,
+              target_commitish: headSha,
+              name: version,
+              body,
+              draft: false,
+              prerelease: false,
+            });
+
+            try {
+              const fileData = fs.readFileSync('payload/accounts_starter.exe');
+              await github.rest.repos.uploadReleaseAsset({
+                owner,
+                repo,
+                release_id: release.id,
+                name: `accounts_starter-${version}.exe`,
+                data: fileData,
+                headers: {
+                  'content-type': 'application/octet-stream',
+                  'content-length': fileData.length,
+                },
+              });
+            } catch (error) {
+              // Do not leave an empty release behind (its tag would consume
+              // this version number).
+              await github.rest.repos.deleteRelease({ owner, repo, release_id: release.id });
+              throw error;
+            }
+
+            core.summary
+              .addHeading(`Published release ${version}`)
+              .addLink('Open GitHub Release', release.html_url)
+              .addRaw(`\n\nAttached \`accounts_starter-${version}.exe\` from build run #${runNumber}.`)
+              .write();
