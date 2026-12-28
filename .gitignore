@@ -1,0 +1,11 @@
+# Rust build output
+/target/
+
+# Internal notes — excluded from git
+/HANDOFF.md
+
+# C++ addon / mod sources — excluded from git
+/native/
+
+# Logs
+*.log

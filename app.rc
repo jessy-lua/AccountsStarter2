@@ -1,0 +1,12 @@
+// Application resources embedded into the release exe by build.rs:
+//   - the application icon (Explorer, taskbar, Alt-Tab)
+// Paths are relative to this file (the crate root); rc.exe is invoked with
+// its working directory set to the .rc file's directory.
+//
+// No UAC manifest here on purpose: the program elevates itself at runtime
+// (is_elevated / elevate_and_restart in src/main.rs, the same mechanism the
+// old batch file used). A `requireAdministrator` manifest would also break
+// the `--protect`/`--harvest` helper processes, which are created as the
+// b_<login> user via CreateProcessWithLogonW — with a split (non-elevated)
+// token such a process fails to start with error 740.
+1 ICON "app_icon.ico"
