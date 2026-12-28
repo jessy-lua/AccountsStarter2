@@ -22,9 +22,14 @@ user (`b_<login>`) and logs in automatically using Steam's refresh token.
   separate.
 * **Running accounts panel**: live list of running accounts with **Stop** and
   **Restart**; progress bar while launching.
-* **Low video settings**: writes a low-spec `cs2_video.txt` into the
-  account's `Steam\userdata\<SteamID32>\730\local\cfg\` (read by CS2 at its
-  next start).
+* **Low video settings**: writes a low-spec `cs2_video.txt` (CS2 `Version` `17`,
+  640×480 windowed) into the account's `Steam\userdata\<SteamID32>\730\local\cfg\`
+  (read by CS2 at its next start, original kept as `cs2_video.txt.bak`).
+  `VendorID` and `DeviceID` (decimal) are filled in from the machine's active
+  physical graphics card (the working PCI adapter driving the display with
+  dedicated VRAM, chosen via SetupAPI + DXGI + DisplayConfig), ignoring
+  integrated GPUs, virtual monitors/adapters (`ROOT\...`, USB display links) and
+  software rasterizers — so CS2 does not auto-reset the settings on launch.
 * **Open user data**: opens the account's folder in `Steam\userdata` in
   Explorer.
 * **Opt-in logging**: silent by default. `-log` appends to

@@ -1139,10 +1139,10 @@ impl App {
             return;
         };
         match crate::video::apply_low_video_settings(&steam_dir, account_id) {
-            Ok(path) => {
+            Ok(applied) => {
                 let mut message = format!(
-                    "Low video settings written for '{name}': {} — CS2 uses them at its next start",
-                    path.display()
+                    "Low video settings written for '{name}' (GPU: {} — VendorID {}, DeviceID {}): {} — CS2 uses them at its next start",
+                    applied.gpu_name, applied.vendor_id, applied.device_id, applied.path.display()
                 );
                 if self.game_is_running(&account.login) {
                     // The game writes its settings back when it quits.

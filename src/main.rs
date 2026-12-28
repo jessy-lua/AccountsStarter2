@@ -8,6 +8,7 @@ mod acl;
 mod avatar;
 mod cs2ch;
 mod friend_code;
+mod gpu;
 mod hive;
 mod http;
 mod icons;
