@@ -22,6 +22,12 @@ user (`b_<login>`) and logs in automatically using Steam's refresh token.
   separate.
 * **Running accounts panel**: live list of running accounts with **Stop** and
   **Restart**; progress bar while launching.
+* **Window arrangement**: each new CS2 window is placed into a free spot computed
+  from the CS2 windows actually on screen right now and their real sizes
+  (`SetWindowPos` once its window appears and its size settles, wrapping to the
+  next row when the screen width is full). There is no running slot counter, so
+  stopping and relaunching an account reuses the freed position instead of
+  moving further right every time.
 * **Low video settings**: writes a low-spec `cs2_video.txt` (CS2 `Version` `17`,
   640×480 windowed) into the account's `Steam\userdata\<SteamID32>\730\local\cfg\`
   (read by CS2 at its next start, original kept as `cs2_video.txt.bak`).
@@ -98,7 +104,10 @@ When you click **Start** on account `<login>`:
      **Start** on an already running account and by **Stop** / **Restart**).
    * Starts `Steam.exe` as `b_<login>` via `CreateProcessWithLogonW` with
      `-master_ipc_name_override t<login>`, `-applaunch 730` and low-load /
-     window flags (no `-login`).
+     window flags (no `-login`), plus `-noborder -x <x> -y <y>` computed from
+     currently open CS2 windows; once CS2's window appears it is moved into a
+     free spot for its measured size via `SetWindowPos` (no resize, no focus
+     change).
    * Watches for CS2 and closes `csgo_singleton_mutex` handles in running CS2
      processes (needs `SeDebugPrivilege` to touch CS2 processes of other
      Windows users).

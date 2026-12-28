@@ -43,7 +43,7 @@ fn to_wide(s: &str) -> Vec<u16> {
 //   -noverifyfiles -nocrashmonitor -nocrashdialog -vrdisable -nohltv -nojoy
 //   -nosound -allowmultiple +open steam://open/minigameslist +fps_max 30
 //   +mat_setvideomode 250 200 1
-//   -noborder -x <x> -y <y>   (window placement: no border, unique position)
+//   -noborder -x <x> -y <y>   (window placement: no border, free position)
 // ----------------------------------------------------------------------------
 
 /// Locate the Steam installation directory.
@@ -776,8 +776,8 @@ impl SteamWatch {
 }
 
 // ----------------------------------------------------------------------------
-// Win32 FFI for finding the CS2 window by class name (SDL_app) and measuring
-// its size after launch.
+// Win32 FFI for finding CS2 windows (class "SDL_app" owned by cs2.exe) and
+// placing new ones in free screen space.
 // ----------------------------------------------------------------------------
 
 #[link(name = "user32")]
@@ -787,12 +787,35 @@ extern "system" {
     fn GetWindowRect(hWnd: *mut c_void, lpRect: *mut RECT) -> i32;
     fn GetWindowThreadProcessId(hWnd: *mut c_void, lpdwProcessId: *mut u32) -> u32;
     fn GetSystemMetrics(nIndex: i32) -> i32;
+    fn IsWindowVisible(hWnd: *mut c_void) -> i32;
+    fn IsIconic(hWnd: *mut c_void) -> i32;
+    fn SetWindowPos(
+        hWnd: *mut c_void,
+        hWndInsertAfter: *mut c_void,
+        X: i32,
+        Y: i32,
+        cx: i32,
+        cy: i32,
+        uFlags: u32,
+    ) -> i32;
+    fn SystemParametersInfoW(
+        uiAction: u32,
+        uiParam: u32,
+        pvParam: *mut c_void,
+        fWinIni: u32,
+    ) -> i32;
 }
 
 const SM_CXSCREEN: i32 = 0;
+const SM_CYSCREEN: i32 = 1;
+const SPI_GETWORKAREA: u32 = 0x0048;
+
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOACTIVATE: u32 = 0x0010;
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct RECT {
     left: i32,
     top: i32,
@@ -800,15 +823,35 @@ struct RECT {
     bottom: i32,
 }
 
-/// A CS2 window: its HWND and the process ID that owns it.
+impl RECT {
+    fn width(&self) -> i32 {
+        (self.right - self.left).max(0)
+    }
+
+    fn height(&self) -> i32 {
+        (self.bottom - self.top).max(0)
+    }
+
+    /// True when the two rectangles overlap by at least one pixel (touching
+    /// edges do not overlap).
+    fn overlaps(&self, other: &RECT) -> bool {
+        self.left < other.right
+            && self.right > other.left
+            && self.top < other.bottom
+            && self.bottom > other.top
+    }
+}
+
+/// An `SDL_app` top-level window and the process ID that owns it.
 #[derive(Debug, Clone, Copy)]
 struct Cs2Window {
     hwnd: *mut c_void,
     pid: u32,
 }
 
-/// Enumeration callback: collects all windows whose class name is "SDL_app"
-/// (the class CS2/SDL2 uses for its main window) along with their process IDs.
+/// Enumeration callback: collects all top-level windows of class "SDL_app"
+/// (used by CS2/SDL2 — and also by Steam's `steamwebhelper`, which is filtered
+/// out by PID afterwards) along with their process IDs.
 extern "system" fn enum_sdl_app_windows(hwnd: *mut c_void, lparam: *mut c_void) -> i32 {
     let windows = match unsafe { (lparam as *mut Vec<Cs2Window>).as_mut() } {
         Some(w) => w,
@@ -832,8 +875,7 @@ extern "system" fn enum_sdl_app_windows(hwnd: *mut c_void, lparam: *mut c_void) 
     1
 }
 
-/// Snapshots all currently visible CS2 windows (class "SDL_app") before launch,
-/// so we can later identify which window is the new one.
+/// Snapshots all `SDL_app` top-level windows currently present.
 fn snapshot_cs2_windows() -> Vec<Cs2Window> {
     let mut windows: Vec<Cs2Window> = Vec::new();
     unsafe {
@@ -845,118 +887,238 @@ fn snapshot_cs2_windows() -> Vec<Cs2Window> {
     windows
 }
 
-/// Finds a CS2 window whose PID was NOT in `existing_pids` — i.e. a window that
-/// appeared after launch. Returns its HWND, PID, and screen rect.
-///
-/// Only windows of a real `cs2.exe` process are considered: Steam's own
-/// windows (`steamwebhelper`) use the same window class `SDL_app`, and
-/// mistaking one of them for the game would end the wait far too early.
-fn find_new_cs2_window(
-    existing_pids: &[u32],
-    cs2_pids: &[u32],
-) -> Option<(*mut c_void, u32, RECT)> {
-    let mut windows: Vec<Cs2Window> = Vec::new();
-    unsafe {
-        EnumWindows(
-            enum_sdl_app_windows as *mut c_void,
-            &mut windows as *mut Vec<Cs2Window> as *mut c_void,
-        );
+/// The primary monitor's work area (screen minus taskbar), with a fallback
+/// to the full primary screen size.
+fn work_area() -> RECT {
+    let mut rect = RECT::default();
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            &mut rect as *mut RECT as *mut c_void,
+            0,
+        )
+    };
+    if ok != 0 && rect.width() > 0 && rect.height() > 0 {
+        return rect;
     }
-    for window in &windows {
-        if !cs2_pids.contains(&window.pid) {
+    RECT {
+        left: 0,
+        top: 0,
+        right: unsafe { GetSystemMetrics(SM_CXSCREEN) },
+        bottom: unsafe { GetSystemMetrics(SM_CYSCREEN) },
+    }
+}
+
+/// Current screen rectangles of all visible, non-minimized CS2 windows that
+/// belong to `cs2_pids`, excluding those belonging to `exclude_pid` (pass 0
+/// to include every CS2 window).
+fn visible_cs2_rects(cs2_pids: &[u32], exclude_pid: u32) -> Vec<RECT> {
+    let mut rects = Vec::new();
+    if cs2_pids.is_empty() {
+        return rects;
+    }
+    for window in snapshot_cs2_windows() {
+        if window.pid == exclude_pid || !cs2_pids.contains(&window.pid) {
             continue;
         }
-        if !existing_pids.contains(&window.pid) {
-            let mut rect = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            if unsafe { GetWindowRect(window.hwnd, &mut rect) } != 0 {
-                return Some((window.hwnd, window.pid, rect));
+        unsafe {
+            if IsWindowVisible(window.hwnd) == 0 || IsIconic(window.hwnd) != 0 {
+                continue;
             }
+            let mut rect = RECT::default();
+            if GetWindowRect(window.hwnd, &mut rect) != 0
+                && rect.width() > 0
+                && rect.height() > 0
+            {
+                rects.push(rect);
+            }
+        }
+    }
+    rects
+}
+
+/// Median size of the currently visible CS2 windows (used only as a size
+/// estimate for the initial `-x`/`-y` before the new window exists), or
+/// 640x480 when no CS2 window is open.
+fn estimated_window_size(rects: &[RECT]) -> (i32, i32) {
+    let mut widths: Vec<i32> = rects.iter().map(|r| r.width()).filter(|w| *w > 0).collect();
+    let mut heights: Vec<i32> = rects.iter().map(|r| r.height()).filter(|h| *h > 0).collect();
+    if widths.is_empty() || heights.is_empty() {
+        return (640, 480);
+    }
+    widths.sort_unstable();
+    heights.sort_unstable();
+    (widths[widths.len() / 2], heights[heights.len() / 2])
+}
+
+/// Finds a CS2 window belonging to a `cs2.exe` process that was NOT running
+/// before launch (`existing_cs2_pids`). Returns its HWND, PID and screen rect.
+///
+/// Only windows of a running `cs2.exe` process are considered: Steam's own
+/// windows (`steamwebhelper`) use the same window class `SDL_app`.
+fn find_new_cs2_window(existing_cs2_pids: &[u32]) -> Option<(*mut c_void, u32, RECT)> {
+    let current_cs2_pids = crate::cs2ch::cs2_pids();
+    for window in snapshot_cs2_windows() {
+        if !current_cs2_pids.contains(&window.pid) || existing_cs2_pids.contains(&window.pid) {
+            continue;
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(window.hwnd, &mut rect) } != 0
+            && rect.width() > 0
+            && rect.height() > 0
+        {
+            return Some((window.hwnd, window.pid, rect));
         }
     }
     None
 }
 
-/// Returns the measured (width, height) of a newly-appeared CS2 window,
-/// excluding any windows that were already running before launch.
-fn measure_new_cs2_window(existing_pids: &[u32]) -> Option<(i32, i32)> {
-    let cs2_pids = crate::cs2ch::cs2_pids();
-    match find_new_cs2_window(existing_pids, &cs2_pids) {
-        Some((_hwnd, pid, rect)) => {
-            let w = rect.right - rect.left;
-            let h = rect.bottom - rect.top;
-            crate::logging::debug(format!("new CS2 window belongs to pid {pid}, size {w}x{h}"));
-            Some((w, h))
+// ----------------------------------------------------------------------------
+// Free-slot placement: computed from the rectangles of the CS2 windows that
+// are ACTUALLY on screen right now — never from a "last position" counter.
+// Closed windows leave gaps that the next launch fills again, and starting
+// when nothing is open always starts at the top-left of the work area.
+// ----------------------------------------------------------------------------
+
+/// Finds the top-most, then left-most free position for a window of
+/// `(width, height)` among `existing` rectangles inside `work`:
+///
+/// * packs left-to-right on a row and wraps to the next row (`y` of the
+///   bottom of the windows above it) when a window would no longer fit the
+///   work area width;
+/// * reuses free gaps left by stopped/moved windows;
+/// * never overlaps an existing window (preferring positions fully inside
+///   `work`; if more windows are open than fit on one screen, rows continue
+///   below `work` without overlapping).
+fn place_window(existing: &[RECT], width: i32, height: i32, work: RECT) -> (i32, i32) {
+    let w = width.max(1);
+    let h = height.max(1);
+    let rects: Vec<RECT> = existing
+        .iter()
+        .copied()
+        .filter(|r| r.width() > 0 && r.height() > 0)
+        .collect();
+
+    let eff_work_w = work.width().max(w);
+    let eff_work_h = work.height().max(h);
+
+    // Candidate top-left coordinates: for a collision-free placement, the
+    // left-most x is either the work area's left edge or the right edge of a
+    // window it sits next to; the top-most y is either the work area's top
+    // edge or the bottom edge of a window it sits below.
+    let mut xs = vec![work.left];
+    let mut ys = vec![work.top];
+    for r in &rects {
+        if r.right > work.left {
+            xs.push(r.right);
         }
-        None => None,
+        if r.bottom > work.top {
+            ys.push(r.bottom);
+        }
     }
-}
+    xs.sort_unstable();
+    xs.dedup();
+    ys.sort_unstable();
+    ys.dedup();
 
-// ----------------------------------------------------------------------------
-// Position tracker: stacks CS2 windows side-by-side, wrapping to the next
-// row when they no longer fit the screen width.
-// ----------------------------------------------------------------------------
+    let mut candidates: Vec<(i32, i32)> =
+        ys.iter().flat_map(|y| xs.iter().map(|x| (*x, *y))).collect();
+    // Reading order: top-to-bottom, then left-to-right.
+    candidates.sort_unstable_by_key(|(x, y)| (*y, *x));
 
-struct PositionState {
-    x: i32,
-    y: i32,
-    row_height: i32,
-    screen_width: i32,
-}
+    let fits_horizontally = |x: i32| x >= work.left && x + w <= work.left + eff_work_w;
+    let fits_vertically = |y: i32| y >= work.top && y + h <= work.top + eff_work_h;
+    let is_free = |x: i32, y: i32| {
+        let candidate = RECT {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        };
+        !rects.iter().any(|r| r.overlaps(&candidate))
+    };
 
-static POSITION_STATE: std::sync::OnceLock<std::sync::Mutex<PositionState>> =
-    std::sync::OnceLock::new();
-
-fn position_state() -> &'static std::sync::Mutex<PositionState> {
-    POSITION_STATE.get_or_init(|| {
-        let screen_width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-        std::sync::Mutex::new(PositionState {
-            x: 0,
-            y: 0,
-            row_height: 0,
-            screen_width,
-        })
-    })
-}
-
-/// Hands out the next launch position (x, y) and advances the tracker
-/// assuming a 512x512 window. The tracker is corrected after the real
-/// window size is measured via [`correct_position`].
-fn take_position() -> (i32, i32) {
-    let mut s = position_state().lock().unwrap();
-    let pos = (s.x, s.y);
-    s.x += 512;
-    s.row_height = s.row_height.max(512);
-    if s.x + 512 > s.screen_width {
-        s.x = 0;
-        s.y += s.row_height;
-        s.row_height = 0;
+    // Pass 1: fully visible inside the work area (above the taskbar).
+    for &(x, y) in &candidates {
+        if fits_horizontally(x) && fits_vertically(y) && is_free(x, y) {
+            return (x, y);
+        }
     }
-    pos
+
+    // Pass 2: more windows than fit on one screen — keep stacking downwards
+    // below the work area, still without overlapping any existing window.
+    for &(x, y) in &candidates {
+        if fits_horizontally(x) && y >= work.top && is_free(x, y) {
+            return (x, y);
+        }
+    }
+
+    (work.left, work.top)
 }
 
-/// Corrects the tracker after measuring the actual window size at
-/// `(taken_x, taken_y)` so subsequent launches use the real dimensions.
-fn correct_position(taken_x: i32, _taken_y: i32, w: i32, h: i32) {
-    let mut s = position_state().lock().unwrap();
-    s.x = taken_x + w;
-    s.row_height = s.row_height.max(h);
-    if s.x + w > s.screen_width {
-        s.x = 0;
-        s.y += s.row_height;
-        s.row_height = 0;
+/// Measures the new CS2 window `hwnd`, finds a free spot for its **current**
+/// size among all other live CS2 windows and moves it there with `SetWindowPos`
+/// (size, Z-order and focus are left untouched). Returns `(x, y, w, h)` of the
+/// target spot, or `None` while the window is not visible yet or has no size.
+fn position_new_window(hwnd: *mut c_void) -> Option<(i32, i32, i32, i32)> {
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            return None;
+        }
     }
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+        return None;
+    }
+    let (w, h) = (rect.width(), rect.height());
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+
+    let mut pid: u32 = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+
+    let current_cs2_pids = crate::cs2ch::cs2_pids();
+    let others = visible_cs2_rects(&current_cs2_pids, pid);
+    let (x, y) = place_window(&others, w, h, work_area());
+
+    if (rect.left, rect.top) != (x, y) {
+        let moved = unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+        if moved == 0 {
+            crate::logging::debug(format!(
+                "SetWindowPos to ({x}, {y}) for CS2 window pid {pid} failed"
+            ));
+        }
+    }
+
+    Some((x, y, w, h))
 }
+
+/// Interval between checks once the new CS2 window has appeared.
+const POSITION_POLL_INTERVAL_MS: u64 = 250;
+/// How many consecutive polls with an unchanged window size mean CS2 has
+/// finished resizing itself (e.g. `mat_setvideomode` after window creation).
+const STABLE_SIZE_POLLS: u32 = 4;
+/// Longest time to wait for the new window's size to settle after it first
+/// appeared.
+const NEW_WINDOW_SETTLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Launch the given account: create the per-account Windows user if needed,
-/// then start Steam (with CS2) as that user at a unique position so windows
-/// stack without overlap. After CS2's window appears (detected by class
-/// name "SDL_app"), its actual size is measured and the position tracker
-/// is corrected.
+/// then start Steam (with CS2) as that user. The window position is computed
+/// from the CS2 windows actually on screen right now (so closed windows' places
+/// are reused), and once CS2's new window appears its exact spot is refined
+/// for its real measured size and applied with `SetWindowPos`.
 ///
 /// `launch_state` is shared with the UI and used to report the progress of
 /// the launch.
@@ -1085,18 +1247,27 @@ pub fn launch_account(
         }
     }
 
-    // hand out a unique screen position for this instance
-    let (pos_x, pos_y) = take_position();
-    crate::logging::info(format!("window position: x={pos_x} y={pos_y}"));
-
-    // Snapshot all CS2 windows already running before launch, so we can
-    // identify which window is the new one after Steam starts CS2.
-    let existing_windows = snapshot_cs2_windows();
-    let existing_pids: Vec<u32> = existing_windows.iter().map(|w| w.pid).collect();
+    // Compute the starting position from the CS2 windows that are actually
+    // on screen right now — never from a counter of past launches. When no
+    // CS2 window is open (e.g. Stop then Start on the same account), this is
+    // the top-left of the work area; otherwise it is the next free slot after
+    // the currently open windows. Once the new CS2 window appears, its exact
+    // position is refined for its real measured size (see `position_new_window`).
+    let existing_cs2_pids = crate::cs2ch::cs2_pids();
     crate::logging::info(format!(
-        "existing CS2 windows before launch: {} (pids: {:?})",
-        existing_windows.len(),
-        existing_pids
+        "running cs2.exe instances before launch: {:?}",
+        existing_cs2_pids
+    ));
+
+    let occupied_rects = visible_cs2_rects(&existing_cs2_pids, 0);
+    let (est_w, est_h) = estimated_window_size(&occupied_rects);
+    let work = work_area();
+    let (pos_x, pos_y) = place_window(&occupied_rects, est_w, est_h, work);
+    crate::logging::info(format!(
+        "window position: x={pos_x} y={pos_y} (from {} open CS2 window(s), est. size {est_w}x{est_h}, work area {}x{})",
+        occupied_rects.len(),
+        work.width(),
+        work.height()
     ));
 
     // The Steam instances that are already running (for the log).
@@ -1108,16 +1279,6 @@ pub fn launch_account(
     crate::logging::info(format!(
         "running steam.exe instances before launch: {:?}",
         steam_pids_before
-    ));
-
-    // The CS2 instances that are already running. Their
-    // csgo_singleton_mutex has to be closed before the new instance starts,
-    // otherwise CS2 refuses to start ("Only one instance of the game can be
-    // running at one time").
-    let existing_cs2_pids = crate::cs2ch::cs2_pids();
-    crate::logging::info(format!(
-        "running cs2.exe instances before launch: {:?}",
-        existing_cs2_pids
     ));
 
     let command_line = build_steam_command_line(&account.login, pos_x, pos_y);
@@ -1230,58 +1391,78 @@ pub fn launch_account(
     // hunting for the csgo_singleton_mutex handle.
     std::thread::sleep(Duration::from_secs(2));
 
-    // Poll for up to 60 seconds.
+    // Poll for up to 120 seconds for the new CS2 window.
     //
     // On every iteration we
     //   * close the csgo_singleton_mutex in the cs2.exe instances that were
     //     already running (the cs2ch logic), and
     //   * look for the NEW CS2 window (class "SDL_app", belonging to a new
-    //     cs2.exe process) so we can measure its real size.
+    //     cs2.exe process). Once it appears, we place it into a free slot
+    //     computed from all other live CS2 windows and their real rectangles,
+    //     and keep it there while CS2 finishes setting its resolution.
     //
     // The mutex has to be closed *before* the new instance starts: a new
     // cs2.exe cannot create the singleton mutex while a previous one still
     // holds it, and would exit with "Only one instance of the game can be
-    // running at one time". So we keep patching for the whole wait — the old
-    // instance may even create its mutex a little later.
+    // running at one time". So we keep patching until the new window has
+    // settled — the old instances may create their mutex a little later.
     crate::logging::info("waiting for CS2 to start and patching csgo_singleton_mutex…");
     let measure_deadline = Instant::now() + Duration::from_secs(120);
     let mut patched = false;
-    let mut measured = false;
-    loop {
-        // Close the mutex of the already running instances on every poll.
-        //
-        // We keep patching until the new window showed up, so we do not
-        // interfere with the new instance afterwards.
-        if !measured {
-            let closed = crate::cs2ch::close_mutexes_in(&existing_cs2_pids);
-            if !closed.is_empty() && !patched {
-                patched = true;
+    let mut placed = false;
+    let mut new_window: Option<*mut c_void> = None;
+    let mut last_size: Option<(i32, i32)> = None;
+    let mut stable_polls: u32 = 0;
+    let mut settle_deadline: Option<Instant> = None;
+
+    while !placed {
+        // Close the mutex of the already running instances on every poll
+        // until the new window is placed and its size has settled.
+        let closed = crate::cs2ch::close_mutexes_in(&existing_cs2_pids);
+        if !closed.is_empty() && !patched {
+            patched = true;
+            crate::logging::info(format!(
+                "csgo_singleton_mutex patched in cs2.exe pids {:?}",
+                closed
+            ));
+            set_progress(0.9);
+        }
+
+        if new_window.is_none() {
+            if let Some((hwnd, pid, _)) = find_new_cs2_window(&existing_cs2_pids) {
                 crate::logging::info(format!(
-                    "csgo_singleton_mutex patched in cs2.exe pids {:?}",
-                    closed
+                    "new CS2 window appeared (pid {pid}) — settling size and position"
                 ));
-                set_progress(0.9);
+                new_window = Some(hwnd);
+                settle_deadline = Some(Instant::now() + NEW_WINDOW_SETTLE_TIMEOUT);
             }
         }
 
-        // Wait for the new CS2 window (class "SDL_app" of a new cs2.exe
-        // process) so we can measure its actual size and position the next
-        // window correctly.
-        if !measured {
-            if let Some((w, h)) = measure_new_cs2_window(&existing_pids) {
-                if w > 0 && h > 0 {
-                    crate::logging::info(format!(
-                        "new CS2 window detected: {w}x{h} at ({pos_x}, {pos_y})"
+        if let Some(hwnd) = new_window {
+            if let Some((x, y, w, h)) = position_new_window(hwnd) {
+                if last_size == Some((w, h)) {
+                    stable_polls += 1;
+                } else {
+                    last_size = Some((w, h));
+                    stable_polls = 0;
+                    crate::logging::debug(format!(
+                        "new CS2 window size {w}x{h}, placed at ({x}, {y})"
                     ));
-                    correct_position(pos_x, pos_y, w, h);
-                    measured = true;
+                }
+                if stable_polls >= STABLE_SIZE_POLLS
+                    || settle_deadline.is_none_or(|d| Instant::now() >= d)
+                {
+                    crate::logging::info(format!(
+                        "new CS2 window positioned at ({x}, {y}) with size {w}x{h}"
+                    ));
                     set_progress(0.95);
+                    placed = true;
                 }
             }
         }
 
         // Everything done — the launch is complete.
-        if measured {
+        if placed {
             break;
         }
 
@@ -1300,11 +1481,11 @@ pub fn launch_account(
 
         if Instant::now() >= measure_deadline {
             crate::logging::warn(format!(
-                "timeout waiting for CS2 (patched={patched}, window measured={measured})"
+                "timeout waiting for CS2 (patched={patched}, window placed={placed})"
             ));
             break;
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(POSITION_POLL_INTERVAL_MS));
     }
 
     // After sign-in / CS2 window detection: harvest the rotated token.
@@ -1579,5 +1760,151 @@ mod tests {
                 .replace("-master_ipc_name_override taccounttwo", "")
         };
         assert_eq!(strip(&a), strip(&b));
+    }
+
+    fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
+        RECT {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        }
+    }
+
+    /// The reported bug: launch an account, press Stop, launch it again.
+    /// When no CS2 window is running anymore, the new window must go back to
+    /// the first position — not to the "second window" slot of a counter.
+    #[test]
+    fn stop_then_relaunch_returns_to_first_position() {
+        let work = rect(0, 0, 1920, 1040);
+        assert_eq!(place_window(&[], 640, 480, work), (0, 0));
+
+        // After Stop no window is open any more, no matter how many times
+        // this is repeated.
+        for _ in 0..5 {
+            assert_eq!(place_window(&[], 250, 200, work), (0, 0));
+        }
+
+        // Respect a non-zero work area origin (e.g. taskbar at the top/left).
+        let offset_work = rect(30, 40, 1950, 1080);
+        assert_eq!(place_window(&[], 640, 480, offset_work), (30, 40));
+    }
+
+    /// The next window is placed next to the windows currently on screen,
+    /// using their ACTUAL sizes (not an assumed 512 or fixed constant).
+    #[test]
+    fn next_position_uses_real_sizes_and_positions_of_open_windows() {
+        let work = rect(0, 0, 1920, 1040);
+        // One small 250x200 window at (0, 0) -> next one right at its right edge.
+        assert_eq!(place_window(&[rect(0, 0, 250, 200)], 250, 200, work), (250, 0));
+        // One 640x480 window -> next one at x = 640.
+        assert_eq!(place_window(&[rect(0, 0, 640, 480)], 640, 480, work), (640, 0));
+
+        // Two windows of different widths: next one goes after the right-most
+        // one on the first row (using its right edge 250 + 500 = 750).
+        let two = [rect(0, 0, 250, 200), rect(250, 0, 750, 300)];
+        assert_eq!(place_window(&two, 300, 200, work), (750, 0));
+    }
+
+    /// When a window in the middle is closed, its gap is reused instead of
+    /// appending at the end of the screen.
+    #[test]
+    fn gaps_from_closed_windows_are_filled() {
+        let work = rect(0, 0, 1920, 1040);
+        // Three 640-wide windows fill a 1920 row: A (0..640), B (640..1280),
+        // C (1280..1920). B is stopped -> only A and C remain -> the new
+        // window goes into B's exact old spot (640, 0).
+        let a_and_c = [rect(0, 0, 640, 480), rect(1280, 0, 1920, 480)];
+        assert_eq!(place_window(&a_and_c, 640, 480, work), (640, 0));
+
+        // Only C remains -> the first free slot is (0, 0) at the left.
+        assert_eq!(place_window(&[rect(1280, 0, 1920, 480)], 640, 480, work), (0, 0));
+
+        // A remains -> the new window goes to (640, 0), where B used to be.
+        assert_eq!(place_window(&[rect(0, 0, 640, 480)], 640, 480, work), (640, 0));
+    }
+
+    /// When a row no longer fits the screen width, the new window wraps to
+    /// the next row below the windows above it — never overlapping.
+    #[test]
+    fn wraps_to_next_row_when_row_is_full() {
+        let work = rect(0, 0, 1920, 1040);
+        let full_row = [
+            rect(0, 0, 640, 480),
+            rect(640, 0, 1280, 480),
+            rect(1280, 0, 1920, 480),
+        ];
+        assert_eq!(place_window(&full_row, 640, 480, work), (0, 480));
+
+        // If the work area height only fits one row, the window still stacks
+        // on the next row without overlapping row 1.
+        let short_work = rect(0, 0, 1920, 700);
+        assert_eq!(place_window(&full_row, 640, 480, short_work), (0, 480));
+
+        // Mixed row heights: the next row starts below the taller window only
+        // where they would overlap.
+        let mixed = [rect(0, 0, 400, 300), rect(400, 0, 1040, 600)];
+        let (x, y) = place_window(&mixed, 640, 480, work);
+        assert!(!RECT {
+            left: x,
+            top: y,
+            right: x + 640,
+            bottom: y + 480
+        }
+        .overlaps(&mixed[0]));
+        assert!(!RECT {
+            left: x,
+            top: y,
+            right: x + 640,
+            bottom: y + 480
+        }
+        .overlaps(&mixed[1]));
+    }
+
+    /// Windows the user moved manually are respected: the new window is
+    /// placed in a spot that does not overlap any of them.
+    #[test]
+    fn never_overlaps_moved_or_overlapping_existing_windows() {
+        let work = rect(0, 0, 1920, 1040);
+        let moved = [
+            rect(200, 100, 900, 580),
+            rect(150, 300, 800, 700),
+            rect(950, 50, 1200, 250),
+        ];
+        let (w, h) = (640, 480);
+        let (x, y) = place_window(&moved, w, h, work);
+        let placed = RECT {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        };
+        assert!(x >= work.left && y >= work.top);
+        assert!(x + w <= work.right && y + h <= work.bottom);
+        for r in &moved {
+            assert!(!placed.overlaps(r), "{placed:?} overlaps {r:?}");
+        }
+    }
+
+    /// Degenerate rectangles (zero or negative size) are ignored by placement.
+    #[test]
+    fn degenerate_rectangles_are_ignored() {
+        let work = rect(0, 0, 1920, 1040);
+        let bad = [rect(0, 0, 0, 0), rect(500, 500, 200, 600)];
+        assert_eq!(place_window(&bad, 640, 480, work), (0, 0));
+    }
+
+    /// Size estimate for the initial `-x`/`-y` comes from the median of the
+    /// currently open CS2 windows (640x480 when none are open).
+    #[test]
+    fn estimated_size_uses_median_or_default() {
+        assert_eq!(estimated_window_size(&[]), (640, 480));
+        let rects = [
+            rect(0, 0, 250, 200),
+            rect(0, 0, 640, 480),
+            rect(0, 0, 800, 600),
+        ];
+        assert_eq!(estimated_window_size(&rects), (640, 480));
+        assert_eq!(estimated_window_size(&[rect(0, 0, 250, 200)]), (250, 200));
     }
 }
