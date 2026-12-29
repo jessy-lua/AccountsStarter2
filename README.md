@@ -25,9 +25,12 @@ user (`b_<login>`) and logs in automatically using Steam's refresh token.
 * **Window arrangement**: each new CS2 window is placed into a free spot computed
   from the CS2 windows actually on screen right now and their real sizes
   (`SetWindowPos` once its window appears and its size settles, wrapping to the
-  next row when the screen width is full). There is no running slot counter, so
-  stopping and relaunching an account reuses the freed position instead of
-  moving further right every time.
+  next row when the screen width is full). Windows taking up the full screen
+  (e.g. CS2 in borderless fullscreen) are ignored completely. If the screen is
+  packed with no free space, new windows cascade on top with a 20px offset
+  (never off-screen, always with a 20px strip left clickable). There is no
+  running slot counter, so stopping and relaunching an account reuses the
+  freed position instead of moving further right every time.
 * **Low video settings**: writes a low-spec `cs2_video.txt` (CS2 `Version` `17`,
   640×480 windowed) into the account's `Steam\userdata\<SteamID32>\730\local\cfg\`
   (read by CS2 at its next start, original kept as `cs2_video.txt.bak`).

@@ -938,12 +938,16 @@ fn visible_cs2_rects(cs2_pids: &[u32], exclude_pid: u32) -> Vec<RECT> {
     rects
 }
 
-/// Median size of the currently visible CS2 windows (used only as a size
-/// estimate for the initial `-x`/`-y` before the new window exists), or
-/// 640x480 when no CS2 window is open.
-fn estimated_window_size(rects: &[RECT]) -> (i32, i32) {
-    let mut widths: Vec<i32> = rects.iter().map(|r| r.width()).filter(|w| *w > 0).collect();
-    let mut heights: Vec<i32> = rects.iter().map(|r| r.height()).filter(|h| *h > 0).collect();
+/// Median size of the currently visible, non-fullscreen CS2 windows (used only
+/// as a size estimate for the initial `-x`/`-y` before the new window exists),
+/// or 640x480 when no such CS2 window is open.
+fn estimated_window_size(rects: &[RECT], work: RECT) -> (i32, i32) {
+    let counted: Vec<&RECT> = rects
+        .iter()
+        .filter(|r| r.width() > 0 && r.height() > 0 && !covers_work_area(r, work))
+        .collect();
+    let mut widths: Vec<i32> = counted.iter().map(|r| r.width()).collect();
+    let mut heights: Vec<i32> = counted.iter().map(|r| r.height()).collect();
     if widths.is_empty() || heights.is_empty() {
         return (640, 480);
     }
@@ -977,36 +981,79 @@ fn find_new_cs2_window(existing_cs2_pids: &[u32]) -> Option<(*mut c_void, u32, R
 // ----------------------------------------------------------------------------
 // Free-slot placement: computed from the rectangles of the CS2 windows that
 // are ACTUALLY on screen right now — never from a "last position" counter.
-// Closed windows leave gaps that the next launch fills again, and starting
-// when nothing is open always starts at the top-left of the work area.
+// Fullscreen windows are ignored completely; when there is no free space left
+// on screen, new windows cascade on top of each other with a 20px offset so
+// every window stays on screen and reachable — never off screen.
 // ----------------------------------------------------------------------------
 
-/// Finds the top-most, then left-most free position for a window of
-/// `(width, height)` among `existing` rectangles inside `work`:
+/// How close to the work area's edges a window must reach (in pixels) to count
+/// as taking up the full screen. Borderless fullscreen covers even more than
+/// the work area (it extends behind the taskbar).
+const FULLSCREEN_TOLERANCE_PX: i32 = 4;
+
+/// Offset of each cascaded window relative to the one below it when the screen
+/// has no free space to pack into without overlapping.
+const CASCADE_OFFSET_PX: i32 = 20;
+
+/// Two window top-left corners closer than this are treated as occupying the
+/// same cascade slot (kept below half the cascade offset so adjacent 20px
+/// steps are distinct).
+const CASCADE_SLOT_TOLERANCE_PX: i32 = CASCADE_OFFSET_PX / 2 - 1;
+
+/// True when a window covers the whole work area — e.g. CS2 in borderless
+/// fullscreen or fullscreen — so packing around it is meaningless.
+fn covers_work_area(r: &RECT, work: RECT) -> bool {
+    r.left <= work.left + FULLSCREEN_TOLERANCE_PX
+        && r.top <= work.top + FULLSCREEN_TOLERANCE_PX
+        && r.right >= work.right - FULLSCREEN_TOLERANCE_PX
+        && r.bottom >= work.bottom - FULLSCREEN_TOLERANCE_PX
+}
+
+/// Finds where to put a new window of `(width, height)` given the rectangles
+/// of the other currently open CS2 windows (`existing`) and the work area
+/// (`work`, screen minus taskbar):
 ///
-/// * packs left-to-right on a row and wraps to the next row (`y` of the
-///   bottom of the windows above it) when a window would no longer fit the
-///   work area width;
-/// * reuses free gaps left by stopped/moved windows;
-/// * never overlaps an existing window (preferring positions fully inside
-///   `work`; if more windows are open than fit on one screen, rows continue
-///   below `work` without overlapping).
+/// 1. Windows taking up the full screen (`covers_work_area`) are ignored as if
+///    they did not exist — packing around a fullscreen CS2 window would leave
+///    zero free space and push new windows off the screen.
+/// 2. Otherwise, finds the top-most, then left-most position that does NOT
+///    overlap any of them and lies fully inside `work` (packing left-to-right,
+///    wrapping to the next row, filling gaps left by closed/moved windows).
+/// 3. If the screen is packed and there is NO non-overlapping free spot inside
+///    `work`, cascades on top of the windows with a [`CASCADE_OFFSET_PX`]-pixel
+///    offset per step, starting at the work area's top-left and taking the
+///    first cascade slot whose top-left corner is not already occupied by
+///    another window's top-left. Every cascade position stays inside `work`
+///    (or anchored at its top-left if a single window is larger than the work
+///    area), so every window remains on screen with a 20px strip to grab.
 fn place_window(existing: &[RECT], width: i32, height: i32, work: RECT) -> (i32, i32) {
     let w = width.max(1);
     let h = height.max(1);
     let rects: Vec<RECT> = existing
         .iter()
         .copied()
-        .filter(|r| r.width() > 0 && r.height() > 0)
+        .filter(|r| r.width() > 0 && r.height() > 0 && !covers_work_area(r, work))
         .collect();
 
-    let eff_work_w = work.width().max(w);
-    let eff_work_h = work.height().max(h);
+    // Available horizontal/vertical travel for the window's top-left while
+    // keeping the window inside the work area (0 if the window is larger than
+    // the work area itself, in which case (work.left, work.top) still puts its
+    // top-left on screen).
+    let span_x = (work.width() - w).max(0);
+    let span_y = (work.height() - h).max(0);
+    let fits_horizontally = |x: i32| x >= work.left && x - work.left <= span_x;
+    let fits_vertically = |y: i32| y >= work.top && y - work.top <= span_y;
+    let is_free = |x: i32, y: i32| {
+        let candidate = RECT {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        };
+        !rects.iter().any(|r| r.overlaps(&candidate))
+    };
 
-    // Candidate top-left coordinates: for a collision-free placement, the
-    // left-most x is either the work area's left edge or the right edge of a
-    // window it sits next to; the top-most y is either the work area's top
-    // edge or the bottom edge of a window it sits below.
+    // 1 & 2: non-overlapping free spot fully inside the work area.
     let mut xs = vec![work.left];
     let mut ys = vec![work.top];
     for r in &rects {
@@ -1027,29 +1074,25 @@ fn place_window(existing: &[RECT], width: i32, height: i32, work: RECT) -> (i32,
     // Reading order: top-to-bottom, then left-to-right.
     candidates.sort_unstable_by_key(|(x, y)| (*y, *x));
 
-    let fits_horizontally = |x: i32| x >= work.left && x + w <= work.left + eff_work_w;
-    let fits_vertically = |y: i32| y >= work.top && y + h <= work.top + eff_work_h;
-    let is_free = |x: i32, y: i32| {
-        let candidate = RECT {
-            left: x,
-            top: y,
-            right: x + w,
-            bottom: y + h,
-        };
-        !rects.iter().any(|r| r.overlaps(&candidate))
-    };
-
-    // Pass 1: fully visible inside the work area (above the taskbar).
     for &(x, y) in &candidates {
         if fits_horizontally(x) && fits_vertically(y) && is_free(x, y) {
             return (x, y);
         }
     }
 
-    // Pass 2: more windows than fit on one screen — keep stacking downwards
-    // below the work area, still without overlapping any existing window.
-    for &(x, y) in &candidates {
-        if fits_horizontally(x) && y >= work.top && is_free(x, y) {
+    // 3: Screen is packed — cascade with a 20px offset per step, never leaving
+    // the work area. Only positions reachable along the (20*k, 20*k) diagonal
+    // while staying inside the work area are used.
+    let max_step_span = span_x.min(span_y);
+    let total_slots = (max_step_span / CASCADE_OFFSET_PX) as usize + 1;
+    for k in 0..total_slots {
+        let offset = (k as i32) * CASCADE_OFFSET_PX;
+        let (x, y) = (work.left + offset, work.top + offset);
+        let slot_taken = rects.iter().any(|r| {
+            (r.left - x).abs() < CASCADE_SLOT_TOLERANCE_PX
+                && (r.top - y).abs() < CASCADE_SLOT_TOLERANCE_PX
+        });
+        if !slot_taken {
             return (x, y);
         }
     }
@@ -1259,12 +1302,18 @@ pub fn launch_account(
         existing_cs2_pids
     ));
 
-    let occupied_rects = visible_cs2_rects(&existing_cs2_pids, 0);
-    let (est_w, est_h) = estimated_window_size(&occupied_rects);
     let work = work_area();
+    let open_rects = visible_cs2_rects(&existing_cs2_pids, 0);
+    let occupied_rects: Vec<RECT> = open_rects
+        .iter()
+        .copied()
+        .filter(|r| !covers_work_area(r, work))
+        .collect();
+    let (est_w, est_h) = estimated_window_size(&open_rects, work);
     let (pos_x, pos_y) = place_window(&occupied_rects, est_w, est_h, work);
     crate::logging::info(format!(
-        "window position: x={pos_x} y={pos_y} (from {} open CS2 window(s), est. size {est_w}x{est_h}, work area {}x{})",
+        "window position: x={pos_x} y={pos_y} ({} open CS2 window(s), {} counted after ignoring fullscreen, est. size {est_w}x{est_h}, work area {}x{})",
+        open_rects.len(),
         occupied_rects.len(),
         work.width(),
         work.height()
@@ -1836,10 +1885,11 @@ mod tests {
         ];
         assert_eq!(place_window(&full_row, 640, 480, work), (0, 480));
 
-        // If the work area height only fits one row, the window still stacks
-        // on the next row without overlapping row 1.
+        // If the work area height only fits one row (no free non-overlapping
+        // spot for another row), the window cascades on top instead of being
+        // pushed below the work area / off the screen.
         let short_work = rect(0, 0, 1920, 700);
-        assert_eq!(place_window(&full_row, 640, 480, short_work), (0, 480));
+        assert_eq!(place_window(&full_row, 640, 480, short_work), (20, 20));
 
         // Mixed row heights: the next row starts below the taller window only
         // where they would overlap.
@@ -1895,16 +1945,123 @@ mod tests {
     }
 
     /// Size estimate for the initial `-x`/`-y` comes from the median of the
-    /// currently open CS2 windows (640x480 when none are open).
+    /// currently open non-fullscreen CS2 windows (640x480 when none are open).
     #[test]
     fn estimated_size_uses_median_or_default() {
-        assert_eq!(estimated_window_size(&[]), (640, 480));
+        let work = rect(0, 0, 1920, 1040);
+        assert_eq!(estimated_window_size(&[], work), (640, 480));
         let rects = [
             rect(0, 0, 250, 200),
             rect(0, 0, 640, 480),
             rect(0, 0, 800, 600),
         ];
-        assert_eq!(estimated_window_size(&rects), (640, 480));
-        assert_eq!(estimated_window_size(&[rect(0, 0, 250, 200)]), (250, 200));
+        assert_eq!(estimated_window_size(&rects, work), (640, 480));
+        assert_eq!(estimated_window_size(&[rect(0, 0, 250, 200)], work), (250, 200));
+        // A fullscreen window must not pull the estimated size to 1920x1080.
+        assert_eq!(
+            estimated_window_size(&[rect(0, 0, 1920, 1080)], work),
+            (640, 480)
+        );
+    }
+
+    /// CS2 in borderless fullscreen takes up the whole monitor (and covers
+    /// the taskbar). Such a window is treated as if it does not exist: the new
+    /// window goes to the top-left of the work area — NEVER below the
+    /// fullscreen window off the bottom of the screen (the reported bug).
+    #[test]
+    fn fullscreen_windows_are_ignored_completely() {
+        let work = rect(0, 0, 1920, 1040);
+        // Borderless fullscreen covers the work area and extends to 1080 behind
+        // the taskbar.
+        let borderless_fullscreen = rect(0, 0, 1920, 1080);
+        assert_eq!(
+            place_window(&[borderless_fullscreen], 640, 480, work),
+            (0, 0),
+            "new window must not be pushed below a fullscreen CS2 window"
+        );
+        // Also true when several fullscreen windows exist and for slightly
+        // different fullscreen bounds (1-2px tolerance).
+        let fullscreen_2 = rect(0, 0, 1920, 1040);
+        assert_eq!(
+            place_window(&[borderless_fullscreen, fullscreen_2], 250, 200, work),
+            (0, 0)
+        );
+
+        // Normal (non-fullscreen) windows are still counted even when a
+        // fullscreen window is also open: new window goes next to the small
+        // one at (0,0,640,480), ignoring the fullscreen one.
+        let mixed = [borderless_fullscreen, rect(0, 0, 640, 480)];
+        assert_eq!(place_window(&mixed, 640, 480, work), (640, 0));
+    }
+
+    /// When the screen is packed and there is no non-overlapping free space,
+    /// new windows stack on top in a cascade with a 20px offset — so each
+    /// lower window keeps a visible 20px strip the user can click — and every
+    /// cascaded window stays fully inside the work area.
+    #[test]
+    fn packed_screen_cascades_with_20px_offsets_and_stays_on_screen() {
+        let work = rect(0, 0, 1920, 1040);
+        // Six 640x480 windows in a 3x2 grid cover (0..1920, 0..960). Only an
+        // 80px strip above the taskbar (960..1040) remains — not enough for
+        // another 480px-tall window, so there is no free space.
+        let mut open = vec![
+            rect(0, 0, 640, 480),
+            rect(640, 0, 1280, 480),
+            rect(1280, 0, 1920, 480),
+            rect(0, 480, 640, 960),
+            rect(640, 480, 1280, 960),
+            rect(1280, 480, 1920, 960),
+        ];
+
+        // Each new launch must cascade 20px further than the previous cascade
+        // window and stay fully inside the work area (above the taskbar).
+        let mut prev_cascade: Option<RECT> = None;
+        for step in 1..=20 {
+            let (x, y) = place_window(&open, 640, 480, work);
+            assert!(x >= work.left, "x={x} left of work area");
+            assert!(y >= work.top, "y={y} above work area");
+            assert!(x + 640 <= work.right, "x+w={} right of work area", x + 640);
+            assert!(
+                y + 480 <= work.bottom,
+                "y+h={} below work area (off screen / behind taskbar)",
+                y + 480
+            );
+            assert_eq!((x, y), (20 * step, 20 * step), "cascade step {step}");
+
+            if let Some(prev) = prev_cascade {
+                assert_eq!(x - prev.left, 20, "horizontal cascade offset must be 20px");
+                assert_eq!(y - prev.top, 20, "vertical cascade offset must be 20px");
+                // The top strip of `prev` between prev.top and y is not
+                // covered by the new window — always 20px tall and visible.
+                assert_eq!(y - prev.top, 20);
+                assert!(prev.bottom - prev.top >= 20);
+            }
+            let placed = rect(x, y, x + 640, y + 480);
+            prev_cascade = Some(placed);
+            open.push(placed);
+        }
+    }
+
+    /// Even absurd crowding or a window larger than the work area must still
+    /// put the window's top-left on screen (never off screen).
+    #[test]
+    fn cascade_never_puts_top_left_off_screen() {
+        let work = rect(0, 0, 1920, 1040);
+        // Occupy every cascade slot's top-left corner along the diagonal.
+        let crowded: Vec<RECT> = (0..=60)
+            .map(|k| {
+                let x = work.left + 20 * k;
+                let y = work.top + 20 * k;
+                rect(x, y, x + 640, y + 480)
+            })
+            .collect();
+        let (x, y) = place_window(&crowded, 640, 480, work);
+        assert!(x >= work.left && y >= work.top);
+        assert!(x + 640 <= work.right && y + 480 <= work.bottom);
+
+        // A window taller/wider than the work area itself anchors at work
+        // top-left so it is still reachable.
+        let big = place_window(&crowded, 2560, 1440, work);
+        assert_eq!(big, (0, 0));
     }
 }
